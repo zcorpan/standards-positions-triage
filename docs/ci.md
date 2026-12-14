@@ -5,7 +5,7 @@ Nothing here runs yet. These are notes on what's already shaped for a bot, and w
 ## Already in place
 
 - `sptriage` never prompts. Writes happen only with `apply --yes`.
-- Auth goes through `gh`, so `GH_TOKEN` works.
+- Auth comes from `GH_TOKEN` (reads go to the API directly) or the `gh` login; writes always go through `gh`. Reading needs only public access; the team and org-member lists come from `sync --people`, which needs `read:org`.
 - Each write in `.state/journal.jsonl` records the actor login.
 - Cache, state and plans dirs are configurable in `sptriage.toml` (`cache_dir`, `state_dir`, `plans_dir`).
 - Plans (`plans/N.json`) are the contract. A bot can produce them, and a maintainer applies them, or a bot does after review.

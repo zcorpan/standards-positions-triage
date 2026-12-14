@@ -320,11 +320,7 @@ def _set_progress(plan_id, n=None, updated=None, clear=False):
 
 
 def team_hint(login):
-    try:
-        role = gh.api(f"orgs/{config.OWNER}/teams/{config.CONTRIBUTOR_TEAM}/memberships/{gh.viewer()}", check=False)
-    except gh.GhError:
-        role = None
-    if role and role.get("role") == "maintainer":
+    if sync.team_role() == "maintainer":
         return f"`gh api -X PUT orgs/{config.OWNER}/teams/{config.CONTRIBUTOR_TEAM}/memberships/{login}`"
     return "ask a team maintainer"
 

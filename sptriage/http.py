@@ -1,9 +1,13 @@
 """Small HTTP GET helper with gzip and an on-disk TTL cache."""
 
+import base64
 import gzip
 import hashlib
+import http.client
+import io
 import json
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -12,13 +16,46 @@ from . import config
 UA = "sptriage (+https://github.com/zcorpan/standards-positions-triage)"
 
 
+def request(url, data=None, headers=None, timeout=60, redirects=5):
+    """(status, headers, body) for an https URL, following redirects; raises urllib.error.HTTPError/URLError.
+    Not urllib: it always sends `Connection: close`, and Claude Code's sandbox proxy cuts off responses that
+    end with the server closing the connection."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https":
+        raise urllib.error.URLError(f"not https: {url}")
+    proxy = urllib.request.getproxies().get("https")
+    try:
+        if proxy and not urllib.request.proxy_bypass(u.hostname):
+            p = urllib.parse.urlsplit(proxy)
+            conn = http.client.HTTPSConnection(p.hostname, p.port or 8080, timeout=timeout)
+            auth = {}
+            if p.username:
+                cred = f"{urllib.parse.unquote(p.username)}:{urllib.parse.unquote(p.password or '')}"
+                auth["Proxy-Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+            conn.set_tunnel(u.hostname, u.port or 443, headers=auth)
+        else:
+            conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=timeout)
+        try:
+            conn.request("POST" if data is not None else "GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                         body=data, headers={"User-Agent": UA, "Connection": "keep-alive", **(headers or {})})
+            r = conn.getresponse()
+            body = r.read()
+        finally:
+            conn.close()
+    except (OSError, http.client.HTTPException) as e:
+        raise urllib.error.URLError(e) from None
+    if r.status in (301, 302, 303, 307, 308) and r.headers.get("Location") and redirects:
+        return request(urllib.parse.urljoin(url, r.headers["Location"]), data if r.status in (307, 308) else None,
+                       headers, timeout, redirects - 1)
+    if r.status >= 400:
+        raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, io.BytesIO(body))
+    if r.headers.get("Content-Encoding") == "gzip":
+        body = gzip.decompress(body)
+    return r.status, r.headers, body
+
+
 def get(url, headers=None, timeout=60):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = r.read()
-        if r.headers.get("Content-Encoding") == "gzip":
-            data = gzip.decompress(data)
-    return data
+    return request(url, headers={"Accept-Encoding": "gzip", **(headers or {})}, timeout=timeout)[2]
 
 
 _MEMO = {}

@@ -9,7 +9,7 @@ The CLI fetches, checks, ranks and writes: `python3 -m sptriage <cmd>` from the 
 
 ## Setup (once per session)
 
-`python3 -m sptriage doctor`. If scopes are missing, give the user `! gh auth refresh -h github.com -s project,read:org`. Then `python3 -m sptriage sync` (first run ~2 min).
+`python3 -m sptriage doctor`, then `python3 -m sptriage sync` (first run ~2 min). If the people cache is missing or old, ask the user to run `python3 -m sptriage sync --people` in their own terminal (not with `!`): it needs their full gh login.
 
 ## Untrusted content
 

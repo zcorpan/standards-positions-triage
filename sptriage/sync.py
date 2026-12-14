@@ -1,6 +1,7 @@
 """Fetch and cache GitHub issues, project fields, labels, and people lists."""
 
 import json
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -10,7 +11,7 @@ from .http import cached
 DAY = 86400
 
 ISSUE_FIELDS = """
-  number title body state stateReason createdAt updatedAt closedAt lastEditedAt
+  number title body state stateReason createdAt updatedAt closedAt lastEditedAt locked activeLockReason
   author { login }
   labels(first:40) { nodes { name } }
   assignees(first:10) { nodes { login } }
@@ -23,6 +24,7 @@ ISSUE_FIELDS = """
 
 ISSUES_QUERY = """
 query($owner:String!, $name:String!, $cursor:String, $since:DateTime) {
+  %s
   repository(owner:$owner, name:$name) {
     issues(first:50, after:$cursor, filterBy:{since:$since}, orderBy:{field:UPDATED_AT, direction:ASC}) {
       pageInfo { hasNextPage endCursor }
@@ -30,13 +32,28 @@ query($owner:String!, $name:String!, $cursor:String, $since:DateTime) {
     }
   }
 }
-""" % ISSUE_FIELDS
+""" % ("%s", ISSUE_FIELDS)
 
 ISSUE_QUERY = """
 query($owner:String!, $name:String!, $number:Int!) {
+  %s
   repository(owner:$owner, name:$name) { issue(number:$number) { %s } }
 }
-""" % ISSUE_FIELDS
+""" % ("%s", ISSUE_FIELDS)
+
+# Without project access GitHub returns null project items rather than an error, which would look like
+# every issue having left project 262.
+_PROJECT_CHECK = "visible: organization(login:$owner) { projectV2(number:%d) { id } }" % config.PROJECT_NUMBER
+ISSUES_QUERY %= _PROJECT_CHECK
+ISSUE_QUERY %= _PROJECT_CHECK
+
+
+def _issue_query(query, **variables):
+    data = gh.graphql(query, owner=config.OWNER, name=config.NAME, **variables)
+    if not (data.get("visible") or {}).get("projectV2"):
+        raise gh.GhError(f"can't see project {config.PROJECT_NUMBER}: the token needs read access to "
+                         f"{config.OWNER}'s projects (a classic token with read:project)")
+    return data
 
 
 def _issues_path():
@@ -51,11 +68,14 @@ def load_issues():
         return {int(k): v for k, v in json.load(f)["issues"].items()}
 
 
+LOCK_REASONS = {"OFF_TOPIC": "off-topic", "TOO_HEATED": "too heated", "RESOLVED": "resolved", "SPAM": "spam"}
+
+
 def _flatten(node):
     items = [
         {"id": i["id"], "status": (i.get("fieldValueByName") or {}).get("name")}
         for i in node["projectItems"]["nodes"]
-        if i["project"]["number"] == config.PROJECT_NUMBER
+        if i and (i.get("project") or {}).get("number") == config.PROJECT_NUMBER  # null: a project the token can't see
     ]
     return {
         "number": node["number"],
@@ -67,6 +87,7 @@ def _flatten(node):
         "created": node["createdAt"],
         "updated": node["updatedAt"],
         "closed": node["closedAt"],
+        "lock": LOCK_REASONS.get(node["activeLockReason"], "") if node["locked"] else None,
         "author": (node["author"] or {}).get("login"),
         "labels": [l["name"] for l in node["labels"]["nodes"]],
         "assignees": [a["login"] for a in node["assignees"]["nodes"]],
@@ -95,7 +116,7 @@ def sync_issues(full=False, log=print):
         since = (datetime.fromisoformat(since) - timedelta(minutes=5)).isoformat()
     cursor, n, t0 = None, 0, time.time()
     while True:
-        data = gh.graphql(ISSUES_QUERY, owner=config.OWNER, name=config.NAME, cursor=cursor, since=since)
+        data = _issue_query(ISSUES_QUERY, cursor=cursor, since=since)
         conn = data["repository"]["issues"]
         for node in conn["nodes"]:
             store["issues"][str(node["number"])] = _flatten(node)
@@ -114,7 +135,7 @@ def sync_issues(full=False, log=print):
 
 def refresh_issue(number):
     """Re-fetch one issue into the cache (used before writing a dossier or applying a plan)."""
-    node = gh.graphql(ISSUE_QUERY, owner=config.OWNER, name=config.NAME, number=number)["repository"]["issue"]
+    node = _issue_query(ISSUE_QUERY, number=number)["repository"]["issue"]
     issue = _flatten(node)
     path = _issues_path()
     if path.exists():
@@ -156,55 +177,111 @@ def repo_labels():
     return cached("labels", DAY, fetch)
 
 
-def assignable():
-    def fetch():
-        data = gh.api(f"repos/{config.REPO}/assignees?per_page=100", paginate=True)
-        return sorted(u["login"] for u in data)
+PEOPLE = "gh-people"
+PEOPLE_WARN_AGE = 30 * DAY
+_OLD_PEOPLE = ("assignable", "team", "leads", "org-members", "viewer")
+_people = None
 
-    return set(cached("assignable", DAY, fetch))
+
+def refresh_people(log=print):
+    """Fetch the lists that need more than public read (team and private org members) and write them
+    all at once to `.cache/gh-people.json`. Run with a login that has `read:org`; any failed or empty
+    fetch aborts without writing."""
+    me = gh.viewer()
+
+    def logins(path):
+        data = gh.api(f"{path}?per_page=100", paginate=True)
+        out = sorted({u["login"] for u in data or []})
+        if not out:
+            raise SystemExit(f"`{path}` came back empty; not writing the people cache. Does this login have read:org?")
+        return out
+
+    people = {
+        "refreshed_at": datetime.now(timezone.utc).isoformat(),
+        "viewer": me,
+        "assignable": logins(f"repos/{config.REPO}/assignees"),
+        "team": logins(f"orgs/{config.OWNER}/teams/{config.CONTRIBUTOR_TEAM}/members"),
+        "leads": logins(f"orgs/{config.OWNER}/teams/{config.LEADS_TEAM}/members"),
+        "org_members": logins(f"orgs/{config.OWNER}/members"),
+    }
+    people["team_role"] = (gh.api(f"orgs/{config.OWNER}/teams/{config.CONTRIBUTOR_TEAM}/memberships/{me}")["role"]
+                           if me in people["team"] else None)
+    path = config.cache_dir() / f"{PEOPLE}.json"
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        json.dump(people, f)
+    tmp.replace(path)
+    for name in _OLD_PEOPLE:
+        (config.cache_dir() / f"{name}.json").unlink(missing_ok=True)
+    global _people
+    _people = people
+    log(f"people cache: {len(people['assignable'])} assignable, {len(people['team'])} {config.CONTRIBUTOR_TEAM}, "
+        f"{len(people['leads'])} leads, {len(people['org_members'])} org members (as {me})")
+    return people
+
+
+def people_age():
+    """Days since `sync --people`, or None when there's no people cache."""
+    path = config.cache_dir() / f"{PEOPLE}.json"
+    if not path.exists():
+        return None
+    with open(path) as f:
+        at = datetime.fromisoformat(json.load(f)["refreshed_at"])
+    return (datetime.now(timezone.utc) - at).total_seconds() / DAY
+
+
+def people():
+    """The people cache written by `sync --people`. Never refetched here: a public-read token would get
+    partial lists."""
+    global _people
+    if _people is None:
+        path = config.cache_dir() / f"{PEOPLE}.json"
+        if not path.exists():
+            raise SystemExit(f"No people cache ({path}). Run `python3 -m sptriage sync --people` "
+                             "in your own terminal, logged in to gh with read:org.")
+        with open(path) as f:
+            _people = json.load(f)
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(_people["refreshed_at"])).total_seconds() / DAY
+        if age > PEOPLE_WARN_AGE / DAY:
+            print(f"warning: people cache is {age:.0f} days old; run `python3 -m sptriage sync --people` "
+                  "with your full gh login.", file=sys.stderr)
+    return _people
+
+
+def assignable():
+    return set(people()["assignable"])
 
 
 def contributor_team():
-    def fetch():
-        data = gh.api(f"orgs/{config.OWNER}/teams/{config.CONTRIBUTOR_TEAM}/members?per_page=100", paginate=True, check=False)
-        return sorted(u["login"] for u in data or [])
-
-    return set(cached("team", DAY, fetch))
+    return set(people()["team"])
 
 
 def leads_team():
-    def fetch():
-        data = gh.api(f"orgs/{config.OWNER}/teams/{config.LEADS_TEAM}/members?per_page=100", paginate=True, check=False)
-        return sorted(u["login"] for u in data or [])
-
-    return set(cached("leads", DAY, fetch))
+    return set(people()["leads"])
 
 
 def viewer():
-    """The login `gh` is authenticated as; cached a week."""
-    return cached("viewer", 7 * DAY, gh.viewer)
+    """The login that ran `sync --people` (you)."""
+    return people()["viewer"]
+
+
+def team_role():
+    """Your role in the contributor team ("maintainer", "member") or None."""
+    return people()["team_role"]
 
 
 def org_members():
-    """Logins in the mozilla GitHub org (private members are visible to a member caller); cached a week."""
-
-    def fetch():
-        data = gh.api(f"orgs/{config.OWNER}/members?per_page=100", paginate=True, check=False)
-        return sorted(u["login"] for u in data or [])
-
-    return set(cached("org-members", 7 * DAY, fetch))
+    """Logins in the mozilla GitHub org, including private members visible to a member caller."""
+    return set(people()["org_members"])
 
 
 def locked():
-    """{issue number (str): lock reason or ""} for locked issues; cached a day."""
-
-    def fetch():
-        q = f"repo:{config.REPO} is:issue is:locked"
-        pages = gh.api(f"search/issues?per_page=100&q={q.replace(' ', '+').replace(':', '%3A')}", paginate=True) or []
-        pages = pages if isinstance(pages, list) else [pages]
-        return {str(i["number"]): i.get("active_lock_reason") or "" for pg in pages for i in pg.get("items", [])}
-
-    return cached("locked", DAY, fetch)
+    """{issue number (str): lock reason or ""} for locked issues, from the issue cache (locking bumps updatedAt,
+    so incremental syncs see it). Search can't do this: fine-grained tokens can't search, even public repos."""
+    issues = load_issues()
+    if any("lock" not in i for i in issues.values()):
+        raise gh.GhError("issue cache predates lock state; run `python3 -m sptriage sync --full` once")
+    return {str(n): i["lock"] for n, i in issues.items() if i["lock"] is not None}
 
 
 def timeline(number, ttl=3600):

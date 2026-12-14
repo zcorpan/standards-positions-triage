@@ -25,11 +25,20 @@ git clone git@github.com:zcorpan/standards-positions-triage.git
 cd standards-positions-triage
 pip install -r requirements.txt          # ruamel.yaml; Python 3.11+
 gh auth refresh -h github.com -s project,read:org   # plus the default `repo` scope
+python3 -m sptriage sync --people        # team, org members, assignable; needs read:org
 python3 -m sptriage doctor
 python3 -m sptriage sync                 # first run ~2 min, then incremental
 ```
 
 You can triage without any write access: reading works for everyone. Applying needs triage rights on the repo and write access to project 262 (`mozilla/standards-contributor`).
+
+Claude doesn't need your gh login. Give it a [classic token](https://github.com/settings/tokens/new) with only `read:project` (no `repo`, so it reads public repos only and can't write), authorize it for `mozilla` under Configure SSO, and put it in `.claude/settings.local.json`:
+
+```json
+{"env": {"GH_TOKEN": "ghp_…", "GH_CONFIG_DIR": ".cache/gh"}}
+```
+
+A fine-grained token with "Public repositories (read-only)" isn't enough: GitHub hides project 262 from it. The team and org-member lists come only from `sync --people`, which you run in your own terminal with your full login. Nothing else refetches them: a missing people cache is an error, and one older than 30 days gets a warning. Run `apply` there too. With `GH_TOKEN` set, sptriage reads the API from Python instead of through `gh`, which can't verify TLS inside Claude Code's sandbox.
 
 Optional local checkouts make the who-to-ask hints better:
 - `~/git/mozilla/firefox` gives `mots.yaml`, moz.build Bugzilla components and `r=` reviewer counts.
@@ -77,7 +86,7 @@ Batch drafting uses the `sp-drafter` agent (Read, Write and Glob only). `.claude
 
 ## Data sources
 
-- GitHub: issues, labels, the project 262 Status field, assignable users, and `mozilla` org members (to tell Mozillians apart from others).
+- GitHub: issues, labels, the project 262 Status field, and (from `sync --people`) assignable users, `mozilla` org members and the contributor and leads teams (to tell Mozillians apart from others).
 - chromestatus `external_reviews/gecko` and per-feature details: stage, milestones, spec, Safari view, wpt dirs, web-feature id.
 - web-features `data.json` and BCD: web-feature ids, per-key Firefox support, MDN URLs, and Bugzilla links from `impl_url`.
 - Bugzilla: bugs whose see_also or URL points at the issue or spec, and component → team.
@@ -88,7 +97,7 @@ Batch drafting uses the `sp-drafter` agent (Read, Write and Glob only). `.claude
 ## Local state
 
 These directories are gitignored and stay on your machine:
-- `.cache/`: fetched data
+- `.cache/`: fetched data, including `gh-people.json` from `sync --people`
 - `plans/`: drafted and applied plans
 - `review/`: the review queues
 - `.state/`:

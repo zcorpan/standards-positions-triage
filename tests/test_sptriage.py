@@ -1,14 +1,19 @@
 import io
 import json
+import os
 import tempfile
+import time
 import unittest
-from contextlib import redirect_stdout
+import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from sptriage import activities, body, checks, config, data, dossier, improve, plan, rank, review, term, untrusted, webfeatures
+from sptriage import activities, body, checks, config, data, dossier, gh, improve, plan, rank, review, sync, term, untrusted, webfeatures
 
 FIX = Path(__file__).parent / "fixtures"
+for _var in ("GH_TOKEN", "GITHUB_TOKEN"):  # tests mock GitHub; a real token would send reads to the API
+    os.environ.pop(_var, None)
 
 
 def fixture(n):
@@ -723,6 +728,143 @@ class InjectionTests(unittest.TestCase):
         self.assertTrue(errs(comment="see /Users/me/notes.txt"))
         self.assertTrue(errs(comment="hi\x1b[2J"))
         self.assertTrue(errs(yml={"rationale": "ok\u202e"}))
+
+
+class PeopleCacheTests(unittest.TestCase):
+    LISTS = {"assignees": ["a", "me"], "standards-contributor/members": ["me", "t"],
+             "standards-positions-leads/members": ["l"], "mozilla/members": ["me", "m"]}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for x in (mock.patch.dict(config.CONF, cache_dir=self.root), mock.patch.object(sync, "_people", None),
+                  mock.patch("sptriage.gh.viewer", return_value="me")):
+            x.start()
+            self.addCleanup(x.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def api(self, lists):
+        def fake(path, paginate=False, check=True):
+            if "/memberships/" in path:
+                return {"role": "maintainer"}
+            return [{"login": x} for k, v in lists.items() if path.split("?")[0].endswith(k) for x in v]
+        return fake
+
+    def test_refresh_then_read_without_fetching(self):
+        (self.root / "team.json").write_text("[]")
+        with mock.patch("sptriage.gh.api", side_effect=self.api(self.LISTS)), redirect_stdout(io.StringIO()):
+            sync.refresh_people()
+        self.assertFalse((self.root / "team.json").exists())
+        sync._people = None
+        with mock.patch("sptriage.gh.api", side_effect=AssertionError("fetched")), \
+                mock.patch("sptriage.gh.graphql", side_effect=AssertionError("fetched")):
+            self.assertEqual(sync.contributor_team(), {"me", "t"})
+            self.assertEqual(sync.org_members(), {"me", "m"})
+            self.assertEqual(sync.viewer(), "me")
+            self.assertIn("gh api -X PUT", plan.team_hint("x"))
+
+    def test_empty_or_failed_fetch_writes_nothing(self):
+        lists = dict(self.LISTS, **{"standards-contributor/members": []})
+        with mock.patch("sptriage.gh.api", side_effect=self.api(lists)), self.assertRaises(SystemExit):
+            sync.refresh_people()
+        with mock.patch("sptriage.gh.api", side_effect=gh.GhError("HTTP 404")), self.assertRaises(gh.GhError):
+            sync.refresh_people()
+        self.assertFalse((self.root / f"{sync.PEOPLE}.json").exists())
+
+    def test_missing_cache_fails_loudly(self):
+        with self.assertRaises(SystemExit) as e:
+            sync.assignable()
+        self.assertIn("sync --people", str(e.exception))
+        self.assertIsNone(sync.people_age())
+
+    def test_old_cache_warns(self):
+        at = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - 40 * 86400))
+        (self.root / f"{sync.PEOPLE}.json").write_text(json.dumps(
+            {"refreshed_at": at, "viewer": "me", "assignable": ["a"], "team": [], "leads": [], "org_members": [],
+             "team_role": None}))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(sync.assignable(), {"a"})
+            sync.assignable()
+        self.assertEqual(err.getvalue().count("40 days old"), 1)
+        self.assertEqual(plan.team_hint("x"), "ask a team maintainer")
+
+    def test_flatten_lock_and_hidden_project_items(self):
+        node = {"number": 5, "title": "t", "body": None, "state": "OPEN", "stateReason": None, "createdAt": "c",
+                "updatedAt": "u", "closedAt": None, "locked": True, "activeLockReason": "TOO_HEATED", "author": None,
+                "labels": {"nodes": []}, "assignees": {"nodes": []}, "participants": {"nodes": []},
+                "projectItems": {"nodes": [None, {"id": "I", "project": {"number": config.PROJECT_NUMBER},
+                                                  "fieldValueByName": {"name": "Unscreened"}}]},
+                "comments": {"totalCount": 0, "nodes": []}}
+        i = sync._flatten(node)
+        self.assertEqual((i["lock"], i["status"]), ("too heated", "Unscreened"))
+        issues = {"5": i, "6": dict(i, lock=None)}
+        (self.root / "issues.json").write_text(json.dumps({"synced_at": None, "issues": issues}))
+        self.assertEqual(sync.locked(), {"5": "too heated"})
+        del issues["6"]["lock"]
+        (self.root / "issues.json").write_text(json.dumps({"synced_at": None, "issues": issues}))
+        with self.assertRaisesRegex(gh.GhError, "sync --full"):
+            sync.locked()
+
+    def test_hidden_project_fails_loudly(self):
+        with mock.patch("sptriage.gh.graphql", return_value={"visible": {"projectV2": None}, "repository": {}}), \
+                self.assertRaisesRegex(gh.GhError, "can't see project"):
+            sync.refresh_issue(1)
+
+    def test_scopes_none(self):
+        out = mock.Mock(stdout="  - Token scopes: none\n", stderr="")
+        with mock.patch("sptriage.gh.run", return_value=out):
+            self.assertEqual(gh.scopes(), set())
+
+
+class DirectApiTests(unittest.TestCase):
+    def resp(self, data, link=None, status=200):
+        return status, {"Link": link} if link else {}, json.dumps(data).encode()
+
+    def test_reads_with_token_skip_gh(self):
+        pages = [self.resp([{"login": "a"}], '<https://api.github.com/x?page=2>; rel="next"'), self.resp([{"login": "b"}])]
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}), mock.patch("sptriage.gh.run", side_effect=AssertionError), \
+                mock.patch("sptriage.http.request", side_effect=pages) as req:
+            self.assertEqual(gh.api("x?per_page=100", paginate=True), [{"login": "a"}, {"login": "b"}])
+        self.assertEqual(req.call_args_list[1].args[0], "https://api.github.com/x?page=2")
+        self.assertEqual(req.call_args_list[0].args[2]["Authorization"], "Bearer t")
+
+    def test_graphql_errors_and_check_false(self):
+        err = urllib.error.HTTPError("u", 404, "nf", {}, io.BytesIO(b"{}"))
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}):
+            with mock.patch("sptriage.http.request", return_value=self.resp({"errors": [{"message": "no"}] * 2})), \
+                    self.assertRaisesRegex(gh.GhError, "^no$"):
+                gh.graphql("{x}")
+            with mock.patch("sptriage.http.request", side_effect=err):
+                self.assertIsNone(gh.api("y", check=False))
+                self.assertEqual(gh.status_code("y"), 404)
+
+    def test_writes_still_use_gh(self):
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}), mock.patch("sptriage.http.request", side_effect=AssertionError), \
+                mock.patch("sptriage.gh.run", return_value=mock.Mock(returncode=0, stdout="")) as run:
+            gh.api("repos/x/issues/1", method="PATCH", fields={"title": "t"})
+        self.assertEqual(run.call_args.args[0][:4], ["api", "repos/x/issues/1", "-X", "PATCH"])
+
+    def test_keep_alive_through_proxy_and_redirect(self):
+        def conn(*a, **k):
+            c = mock.Mock()
+            r = mock.Mock(status=302, headers={"Location": "/b"}) if not conns else mock.Mock(status=200, headers={})
+            r.read.return_value = b"ok"
+            c.getresponse.return_value = r
+            conns.append((a, c))
+            return c
+        conns = []
+        with mock.patch.dict("os.environ", {"https_proxy": "http://u:p@127.0.0.1:9", "no_proxy": ""}, clear=True), \
+                mock.patch("http.client.HTTPSConnection", side_effect=conn):
+            from sptriage import http
+            self.assertEqual(http.get("https://h.example/a?x=1"), b"ok")
+        (addr, c), (_, c2) = conns
+        self.assertEqual(addr, ("127.0.0.1", 9))
+        self.assertEqual(c.set_tunnel.call_args.args[:2], ("h.example", 443))
+        self.assertTrue(c.set_tunnel.call_args.kwargs["headers"]["Proxy-Authorization"].startswith("Basic "))
+        self.assertEqual(c.request.call_args.args[:2], ("GET", "/a?x=1"))
+        self.assertEqual(c.request.call_args.kwargs["headers"]["Connection"], "keep-alive")
+        self.assertEqual(c2.request.call_args.args[1], "/b")
 
 
 class MiscTests(unittest.TestCase):

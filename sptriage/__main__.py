@@ -13,6 +13,8 @@ def main(argv=None):
 
     s = sub.add_parser("sync", help="fetch issues (incremental) into .cache/")
     s.add_argument("--full", action="store_true", help="refetch everything, including closed issues")
+    s.add_argument("--people", action="store_true",
+                   help="only refresh the people cache (team, org members, assignable); needs read:org")
 
     s = sub.add_parser("queue", help="ranked table of issues to look at")
     s.add_argument("--status", help="project status, e.g. Unscreened")
@@ -58,7 +60,7 @@ def main(argv=None):
 
     sub.add_parser("agenda", help="markdown for the triage meeting notes")
     sub.add_parser("improve", help="summarize corrections and skill notes")
-    sub.add_parser("doctor", help="check auth scopes and local data sources")
+    sub.add_parser("doctor", help="check GitHub access, the people cache and local data sources")
 
     a = ap.parse_args(argv)
     from . import untrusted
@@ -69,7 +71,10 @@ def main(argv=None):
 
     if a.cmd == "sync":
         from . import sync
-        sync.sync_issues(full=a.full)
+        if a.people:
+            sync.refresh_people()
+        else:
+            sync.sync_issues(full=a.full)
         return 0
 
     from . import checks
@@ -146,16 +151,46 @@ def _synced():
         return json.load(f).get("synced_at", "?")[:16]
 
 
+PROBE = """query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) { issues(first:1) { totalCount } }
+  organization(login:$owner) { projectV2(number:$number) { items(first:1) { nodes { id } } } }
+}"""
+
+
 def doctor():
-    from . import gh
+    from . import gh, sync
     ok = True
-    sc = gh.scopes()
-    need = {"repo", "project", "read:org"}
-    missing = need - sc
-    print(f"gh scopes: {', '.join(sorted(sc)) or '?'}")
-    if missing:
+    try:
+        print(f"gh: logged in as {gh.viewer()}")
+        can_read = True
+        try:
+            d = gh.graphql(PROBE, owner=config.OWNER, name=config.NAME, number=config.PROJECT_NUMBER)
+            if not d["organization"]["projectV2"]:
+                raise gh.GhError("project not visible to this token (GitHub returns null, not an error); "
+                                 "a classic token with read:project can read it")
+            print(f"  can read {config.REPO} and project {config.PROJECT_NUMBER}")
+        except gh.GhError as e:
+            ok = can_read = False
+            print(f"  can't read issues or project {config.PROJECT_NUMBER}: {e}")
+        sc = gh.scopes()
+        need = {"repo", "project", "read:org"}
+        if need <= sc:
+            print("  scopes cover `sync --people` and `apply`")
+        else:
+            why = f"missing {', '.join(sorted(need - sc))}" if sc else "no OAuth scopes (fine-grained token?)"
+            print(f"  {why}{': fine for reading' if can_read else ''}. Run `sync --people` and `apply` in your own "
+                  f"terminal, logged in with "
+                  f"`gh auth refresh -h github.com -s project,read:org`.")
+    except gh.GhError as e:
         ok = False
-        print(f"  missing {', '.join(sorted(missing))}: run `gh auth refresh -h github.com -s {','.join(sorted(missing))}`")
+        print(f"gh: not usable: {e}")
+    age = sync.people_age()
+    if age is None:
+        ok = False
+        print("people cache: missing; run `python3 -m sptriage sync --people` with your full gh login")
+    else:
+        stale = age > sync.PEOPLE_WARN_AGE / sync.DAY
+        print(f"people cache: {age:.0f} days old" + ("; refresh with `sync --people`" if stale else ""))
     print(f"firefox checkout: {config.firefox_path() or 'not found (mots.yaml fetched remotely; no git-log reviewers)'}")
     print(f"BCD checkout: {config.bcd_path() or 'not found (npm data.json used)'}")
     try:
