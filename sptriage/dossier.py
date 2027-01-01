@@ -7,7 +7,7 @@ from . import activities, bugzilla, checks, config, data, firefox, people, sync,
 from .untrusted import q
 from .rank import STATUS_ABBR
 
-OP_CAP, COMMENT_CAP, MOZ_COMMENT_CAP, COMMENTS = 2000, 500, 4000, 8
+OP_CAP, COMMENT_CAP, REPLY_CAP, MOZ_COMMENT_CAP, COMMENTS = 2000, 500, 2000, 4000, 8
 
 
 def hints(issue, ctx, cs_feature=None, wf=None):
@@ -117,7 +117,9 @@ def _comment(c, issue, ctx):
         src += f", edited {c['edited'][:10]}" + (" after later replies" if later else "")
     if c.get("minimized"):
         src += f", minimized on GitHub as {c['minimized'].lower().replace('_', ' ')} (doesn't count)"
-    return untrusted.block(c["body"], MOZ_COMMENT_CAP if moz else COMMENT_CAP, src)
+    # After a Mozillian's comment, others may be answering it.
+    reply = any(ctx.is_mozillian(o["author"]) and o["at"] < c["at"] for o in checks.visible_comments(issue))
+    return untrusted.block(c["body"], MOZ_COMMENT_CAP if moz else REPLY_CAP if reply else COMMENT_CAP, src)
 
 
 def _pr_reviewer_lines(issue, ctx, pn=None):
@@ -160,6 +162,9 @@ def build(number, ctx, refresh=True):
         refs = [e["ref"] for e in tl if e["event"] == "cross-referenced" and e.get("ref")]
         if refs:
             lines.append("referenced from: " + ", ".join(refs[-5:]))
+        prs = {e["ref"]: e["open_pr"] for e in tl if e.get("ref") and "open_pr" in e}
+        if prs:
+            lines.append("open PRs referencing this: " + ", ".join(f"{u} {q(t)}" for u, t in list(prs.items())[-5:]))
     except Exception as e:
         lines.append(f"(timeline unavailable: {e})")
 

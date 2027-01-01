@@ -301,6 +301,8 @@ def timeline(number, ttl=3600):
                 if ev == "cross-referenced":
                     src = (e.get("source") or {}).get("issue") or {}
                     item["ref"] = src.get("html_url")
+                    if src.get("pull_request") and src.get("state") == "open":
+                        item["open_pr"] = src.get("title") or ""
                 keep.append(item)
         return keep
 
