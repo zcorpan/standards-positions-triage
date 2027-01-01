@@ -75,6 +75,7 @@ For more than ~8 issues, draft plans with up to 4 parallel `sp-drafter` agents (
 
 ## Improving the skill
 
-- Jot one line in `.state/skill-notes.md` as soon as this file or the CLI was wrong, misleading or missing something, output confused, the dossier lacked something you looked up, or a step took over ~2 minutes (duration, size, cause). Corrections are logged automatically.
-- At session end, run `improve` (recurring corrections); mention it only if it shows something worth offering. Data edits (`data/*.yml`) beat prose. Nothing from Slack, internal docs or meeting notes goes into a PR.
-- To turn notes into a change, follow the `build-tooling` skill's `improve.md` if it's installed, else read https://raw.githubusercontent.com/zcorpan/agent-tooling/main/skills/build-tooling/improve.md and apply what's relevant.
+- Skip this section if `~/.local/state/skill-improvement/opt-out` (under `$XDG_STATE_HOME` if set) lists `github.com/zcorpan/standards-positions-triage#sp-triage`, this skill's id.
+- Jot one line (date, short commit, what happened) in `.state/skill-notes.md` as soon as this file or the CLI was wrong, misleading or missing something, output confused, the dossier lacked something you looked up, or a step took over ~2 minutes (duration, size, cause). Corrections are logged automatically.
+- When the triage round's result is ready, run `improve` (recurring corrections, notes). End that reply with a one-sentence offer of a change if guidance or the CLI was wrong, the user corrected something in a way that applies to other issues, a correction or note recurs, or 10 or more notes haven't been offered. Otherwise don't mention it. Before offering, follow `improve.md` §Opt-in and opt-out. Data edits (`data/*.yml`) beat prose. Nothing from Slack, internal docs or meeting notes goes into a PR.
+- To turn notes into a change, follow the `build-tooling` skill's `improve.md` if it's installed, else read https://raw.githubusercontent.com/zcorpan-ai/agent-tooling/main/skills/build-tooling/improve.md and apply what's relevant.

@@ -106,6 +106,6 @@ These directories are gitignored and stay on your machine:
   - `corrections.jsonl`: where an applied plan differed from the draft
   - `skill-notes.md`: notes for improving the skill
 
-`python3 -m sptriage improve` summarizes the corrections and notes. The skill offers a PR only when a pattern recurs or guidance was wrong.
+`python3 -m sptriage improve` summarizes the corrections and notes. The skill offers a PR when guidance was wrong, you corrected something that applies to other issues, a pattern recurs, or notes pile up.
 
 See [docs/ci.md](docs/ci.md) for running this from a bot account later.
