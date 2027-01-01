@@ -693,6 +693,34 @@ class InjectionTests(unittest.TestCase):
         self.assertIn("link text shows wicg.github.io but goes to evil.example", op[3])
         self.assertIn('source="comment by @spammer (non-Mozillian) 2026-02-01, minimized on GitHub as spam', text)
 
+    def test_dossier_lists_open_prs(self):
+        tl = [{"event": "cross-referenced", "at": "x", "ref": "https://github.com/o/r/pull/1", "open_pr": EVIL_TITLE},
+              {"event": "cross-referenced", "at": "x", "ref": "https://github.com/o/r/issues/2"}]
+        with mock.patch("sptriage.sync.timeline", return_value=tl):
+            text = dossier.build(9000, self.ctx, refresh=False)
+        self.assertIn(f"open PRs referencing this: https://github.com/o/r/pull/1 {untrusted.q(EVIL_TITLE)}\n", text)
+
+    def test_reply_to_mozillian_gets_more_room(self):
+        def shown(comments):
+            return dossier._comment(comments[-1], {**EVIL, "comments": comments}, self.ctx)
+        long = {"author": "mallory", "at": "2026-05-02T00:00:00Z", "body": "a" * 1500}
+        moz = {"author": "bholley", "at": "2026-05-01T00:00:00Z", "body": "Why?"}
+        self.assertNotIn("a" * 600, shown([long]))
+        self.assertIn("a" * 1500, shown([moz, long]))
+        self.assertNotIn("a" * 600, shown([{**moz, "minimized": "SPAM"}, long]))
+
+    def test_no_status_change_when_proposal_may_be_contested(self):
+        def mismatch(*comments):
+            issue = {**EVIL, "body": "", "comments": [{"author": a, "at": f"2026-05-0{i}T00:00:00Z", "body": b}
+                                                      for i, (a, b) in enumerate(comments, 1)]}
+            return [m for c, m in checks.run(issue, self.ctx) if c == "status-mismatch" and "is proposed" in m]
+        self.ctx.is_mozillian = lambda l: l in ("bholley", "emilio")
+        firm = mismatch(("bholley", "I propose positive."))
+        self.assertEqual(len(firm), 1)
+        self.assertNotIn("unless hedged", firm[0])
+        self.assertIn("unless hedged", mismatch(("bholley", "This seems reasonable to me."))[0])
+        self.assertEqual(mismatch(("bholley", "I propose positive."), ("emilio", "I disagree.")), [])
+
     def test_checks_ignore_hidden_and_minimized(self):
         self.assertEqual(checks.proposals(EVIL, self.ctx), [])  # spam is minimized; the non-member doesn't count
         self.assertIsNone(checks.proposed("Thanks <!-- Proposed position: positive -->"))

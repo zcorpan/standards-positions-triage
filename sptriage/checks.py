@@ -227,8 +227,10 @@ def run(issue, ctx):
             f.append(("ready-close", f"{c['author']} {how} {age}d ago{note}"))
         else:
             f.append(("proposed", f"{c['author']} proposed {p} {age}d ago (wait until {config.CONF['close_days']}d)"))
-        if status in ("Unscreened", "Needs assignees", "Needs proposed position"):
-            f.append(("status-mismatch", f"status {status!r} but a position is proposed → 'Position is proposed'"))
+        # With later Mozillian comments, someone may have objected; then the status stays.
+        if status in ("Unscreened", "Needs assignees", "Needs proposed position") and not later:
+            f.append(("status-mismatch", f"status {status!r} but a position is proposed → 'Position is proposed'"
+                      + (" unless hedged" if soft else "")))
     elif is_open and status == "Position is proposed" and not pos:
         moz = [c for c in comments if ctx.is_mozillian(c["author"])]
         last = moz[-1]["at"] if moz else issue["updated"]
